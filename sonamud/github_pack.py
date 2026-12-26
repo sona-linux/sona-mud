@@ -11,7 +11,14 @@ file of a commit with its git "blob" fingerprint, so:
 - an update compares the newest commit's list with the one recorded at the
   last install, and downloads only new and changed files;
 - the commit installed is written to the pack's own version file
-  (updater/installed.txt for Frontier), which its script tells the game.
+  (updater/installed.txt for Frontier), which its script tells the game;
+- a pack may sit in a folder of its repository (Prometheus keeps its
+  MUSHclient folder in prometheus/): its files go straight into the
+  pack's own folder;
+- sounds kept with Git LFS are only a small "pointer" in GitHub's list
+  and raw files: the real file comes from GitHub's LFS address, and is
+  checked against the pointer's SHA-256 fingerprint. A pointer is never
+  written in place of a sound.
 
 Nothing outside the pack's folder is written, and only files Sona MUD
 installed itself are ever removed.
@@ -38,6 +45,10 @@ MANIFEST_NAME = ".sona-mud-github.json"
 # GitHub's addresses. Tests point these at a stand-in on this computer.
 API_BASE = os.environ.get("SONA_MUD_GITHUB_API", "https://api.github.com")
 RAW_BASE = os.environ.get("SONA_MUD_GITHUB_RAW", "https://raw.githubusercontent.com")
+LFS_BASE = os.environ.get("SONA_MUD_GITHUB_LFS", "https://media.githubusercontent.com/media")
+# Git LFS pointers are small text files that start like this.
+_LFS_HEAD = b"version https://git-lfs.github.com/spec/v1"
+_LFS_MAX = 1024
 
 ProgressFn = Callable[[str, int, str], None]
 
@@ -50,13 +61,30 @@ class GithubPackSource:
     branch: str = "main"
     # Folders (ending in "/") or single files to install, relative to the repository.
     paths: tuple[str, ...] = ()
-    # The pack's own record of the commit it has (written after each install/update).
+    # The pack's own record of the commit it has (written after each install/update),
+    # relative to the pack's folder.
     version_file: str = ""
+    # The repository folder that holds the pack (ending in "/"): its files go
+    # straight into the pack's folder, without this part of their path.
+    prefix: str = ""
+    # A file (repository path) that shows a folder holds this pack when Sona MUD
+    # did not install it file by file (an older Sona MUD unpacked GitHub's zip).
+    # Such a pack is taken on: its first check compares every file, and no file
+    # of it is ever removed, because Sona MUD has no record of installing them.
+    marker: str = ""
 
     def wants(self, path: str) -> bool:
+        if self.prefix and not path.startswith(self.prefix):
+            return False
         if not self.paths:
             return True
         return any(path == p or (p.endswith("/") and path.startswith(p)) for p in self.paths)
+
+    def local(self, path: str) -> str:
+        """Where a repository file goes, relative to the pack's folder."""
+        if self.prefix and path.startswith(self.prefix):
+            return path[len(self.prefix):]
+        return path
 
 
 @dataclass
@@ -126,6 +154,11 @@ def git_blob_sha(path: Path) -> str:
     return h.hexdigest()
 
 
+def blob_sha_of(data: bytes) -> str:
+    """The git blob fingerprint of some bytes."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
 def _safe_target(root: Path, rel: str) -> Path:
     clean = rel.replace("\\", "/")
     parts = clean.split("/")
@@ -135,6 +168,36 @@ def _safe_target(root: Path, rel: str) -> Path:
     if not str(target).startswith(str(root.resolve()) + os.sep):
         raise PackError(f"The soundpack lists a file outside its folder: {rel!r}")
     return target
+
+
+def _lfs_pointer(data: bytes) -> Optional[tuple[str, int]]:
+    """(SHA-256, size) if data is a Git LFS pointer, else None."""
+    if len(data) > _LFS_MAX or not data.startswith(_LFS_HEAD):
+        return None
+    oid, size = "", -1
+    for line in data.decode("ascii", errors="replace").splitlines():
+        if line.startswith("oid sha256:"):
+            oid = line[len("oid sha256:"):].strip()
+        elif line.startswith("size "):
+            try:
+                size = int(line[len("size "):].strip())
+            except ValueError:
+                return None
+    if len(oid) != 64 or not all(c in "0123456789abcdef" for c in oid) or size < 0:
+        return None
+    return oid, size
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _raw_url(raw_base: str, src: GithubPackSource, commit: str, path: str) -> str:
+    return f"{raw_base.rstrip('/')}/{src.repo}/{commit}/{urllib.parse.quote(path)}"
 
 
 def _get(url: str, timeout: float, accept: str = "application/vnd.github+json") -> bytes:
@@ -206,7 +269,16 @@ def read_manifest(root: Path) -> dict:
 
 
 def is_github_pack(root: Path, src: GithubPackSource) -> bool:
-    return read_manifest(root).get("repo") == src.repo
+    man = read_manifest(root)
+    if man:
+        return man.get("repo") == src.repo
+    # Not installed file by file, but holds this pack (see GithubPackSource.marker).
+    if not src.marker:
+        return False
+    try:
+        return _safe_target(Path(root), src.local(src.marker)).is_file()
+    except PackError:
+        return False
 
 
 def _write_manifest(root: Path, src: GithubPackSource, commit: str, files: dict[str, tuple[str, int]]) -> None:
@@ -220,31 +292,43 @@ def _write_manifest(root: Path, src: GithubPackSource, commit: str, files: dict[
     tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
     os.replace(tmp, Path(root) / MANIFEST_NAME)
     if src.version_file:
-        vf = _safe_target(Path(root), src.version_file)
+        vf = _safe_target(Path(root), src.local(src.version_file))
         vf.parent.mkdir(parents=True, exist_ok=True)
         vf.write_text(commit + "\n", encoding="utf-8")
 
 
 # ------------------------------------------------------------------ download
+def _save(url: str, part: Path, timeout: float) -> None:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp, open(part, "wb") as out:
+        while True:
+            chunk = resp.read(1 << 16)
+            if not chunk:
+                break
+            out.write(chunk)
+
+
 def _download_file(src: GithubPackSource, commit: str, path: str, sha: str, root: Path,
-                   raw_base: str, timeout: float) -> int:
-    target = _safe_target(root, path)
+                   raw_base: str, timeout: float, lfs_base: str = LFS_BASE) -> int:
+    target = _safe_target(root, src.local(path))
     target.parent.mkdir(parents=True, exist_ok=True)
-    url = f"{raw_base.rstrip('/')}/{src.repo}/{commit}/{urllib.parse.quote(path)}"
+    url = _raw_url(raw_base, src, commit, path)
     part = target.with_name(target.name + ".part")
     last: Optional[BaseException] = None
     for _attempt in range(3):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=timeout) as resp, open(part, "wb") as out:
-                while True:
-                    chunk = resp.read(1 << 16)
-                    if not chunk:
-                        break
-                    out.write(chunk)
+            _save(url, part, timeout)
             got = git_blob_sha(part)
             if sha and got != sha:
                 raise PackError(f"{path} arrived damaged (its fingerprint did not match).")
+            pointer = _lfs_pointer(part.read_bytes()) if part.stat().st_size <= _LFS_MAX else None
+            if pointer is not None:
+                # Only a Git LFS pointer: the real file is at GitHub's LFS address.
+                oid, size = pointer
+                _save(f"{lfs_base.rstrip('/')}/{src.repo}/{commit}/{urllib.parse.quote(path)}",
+                      part, timeout)
+                if part.stat().st_size != size or _sha256(part) != oid:
+                    raise PackError(f"{path} arrived damaged (its fingerprint did not match).")
             os.replace(part, target)
             return target.stat().st_size
         except urllib.error.HTTPError as exc:
@@ -270,15 +354,55 @@ def _size(n: int) -> str:
     return f"{max(1, round(n / 1024))} KB"
 
 
+def _already_here(src: GithubPackSource, commit: str, path: str, sha: str, size: int, root: Path,
+                  raw_base: str, timeout: float) -> bool:
+    """True if the pack's folder already has this file as it is at commit. For a
+    file GitHub lists as small (maybe a Git LFS pointer), the pointer is fetched
+    and the file here is checked against its SHA-256 fingerprint."""
+    target = _safe_target(root, src.local(path))
+    if not target.is_file():
+        return False
+    if target.stat().st_size == size and git_blob_sha(target) == sha:
+        return True
+    if size > _LFS_MAX:
+        return False
+    try:
+        data = _get(_raw_url(raw_base, src, commit, path), timeout, accept="*/*")
+    except Exception:
+        return False
+    if sha and blob_sha_of(data) != sha:
+        return False
+    pointer = _lfs_pointer(data)
+    if pointer is None:
+        return False
+    oid, real_size = pointer
+    return target.stat().st_size == real_size and _sha256(target) == oid
+
+
+def _missing(src: GithubPackSource, commit: str, files: dict[str, tuple[str, int]], root: Path,
+             raw_base: str, timeout: float, workers: int = 8) -> dict[str, tuple[str, int]]:
+    """Those of files that the pack's folder does not have yet."""
+    out: dict[str, tuple[str, int]] = {}
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        futs = {pool.submit(_already_here, src, commit, p, s, n, root, raw_base, timeout): p
+                for p, (s, n) in files.items()}
+        for fut in as_completed(futs):
+            p = futs[fut]
+            if not fut.result():
+                out[p] = files[p]
+    return out
+
+
 def _fetch(src: GithubPackSource, commit: str, todo: dict[str, tuple[str, int]], root: Path,
-           report: ProgressFn, raw_base: str, timeout: float, workers: int, verb: str) -> None:
+           report: ProgressFn, raw_base: str, timeout: float, workers: int, verb: str,
+           lfs_base: str = LFS_BASE) -> None:
     total = sum(n for _s, n in todo.values()) or 1
     done_bytes = 0
     done_files = 0
     last_pct = -1
     lock = threading.Lock()
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        futs = {pool.submit(_download_file, src, commit, p, s, root, raw_base, timeout): p
+        futs = {pool.submit(_download_file, src, commit, p, s, root, raw_base, timeout, lfs_base): p
                 for p, (s, _n) in todo.items()}
         try:
             for fut in as_completed(futs):
@@ -300,7 +424,7 @@ def _fetch(src: GithubPackSource, commit: str, todo: dict[str, tuple[str, int]],
 
 def install(src: GithubPackSource, root: Path, on_progress: Optional[ProgressFn] = None,
             api_base: str = API_BASE, raw_base: str = RAW_BASE, timeout: float = 60.0,
-            workers: int = 8) -> str:
+            workers: int = 8, lfs_base: str = LFS_BASE) -> str:
     """Install (or finish installing) the pack into root. Returns the commit installed."""
     def report(stage: str, pct: int, msg: str) -> None:
         if on_progress:
@@ -314,24 +438,20 @@ def install(src: GithubPackSource, root: Path, on_progress: Optional[ProgressFn]
     report("check", 0, f"Asking GitHub for the newest {src.repo} soundpack...")
     commit = latest_commit(src, api_base)
     files = remote_files(src, commit, api_base)
-    todo = {}
-    for path, (sha, size) in files.items():
-        target = _safe_target(root, path)
-        if target.is_file() and target.stat().st_size == size and git_blob_sha(target) == sha:
-            continue
-        todo[path] = (sha, size)
+    todo = _missing(src, commit, files, root, raw_base, timeout, workers)
     have = len(files) - len(todo)
     if have:
         report("download", 0, f"{have} of {len(files)} files are already here; downloading the other {len(todo)}.")
     if todo:
-        _fetch(src, commit, todo, root, report, raw_base, timeout, workers, "Downloaded")
+        _fetch(src, commit, todo, root, report, raw_base, timeout, workers, "Downloaded", lfs_base)
     _write_manifest(root, src, commit, files)
     report("done", 100, f"Soundpack installed: {len(files)} files (version {commit[:7]}).")
     return commit
 
 
 def check_for_update(src: GithubPackSource, root: Path, api_base: str = API_BASE,
-                     timeout: float = 10.0) -> Optional[PackUpdate]:
+                     timeout: float = 10.0, raw_base: str = RAW_BASE,
+                     lfs_base: str = LFS_BASE) -> Optional[PackUpdate]:
     """None when the installed pack is the newest; otherwise what would change."""
     man = read_manifest(root)
     current = str(man.get("commit") or "")
@@ -340,17 +460,12 @@ def check_for_update(src: GithubPackSource, root: Path, api_base: str = API_BASE
         return None
     files = remote_files(src, latest, api_base, max(timeout, 20.0))
     old: dict[str, str] = dict(man.get("files") or {})
-    changed = []
-    size = 0
-    for path, (sha, n) in files.items():
-        if old.get(path) == sha:
-            continue
-        target = _safe_target(Path(root), path)
-        # An older Sona MUD or a manual copy may already have the file.
-        if target.is_file() and target.stat().st_size == n and git_blob_sha(target) == sha:
-            continue
-        changed.append(path)
-        size += n
+    # An older Sona MUD or a manual copy may already have the file.
+    unsure = {p: v for p, v in files.items() if old.get(p) != v[0]}
+    missing = _missing(src, latest, unsure, Path(root), raw_base, max(timeout, 20.0))
+    changed = sorted(missing)
+    # Git LFS files are listed by their pointer's size; the real size is not known yet.
+    size = sum(n for _s, n in missing.values())
     removed = sorted(p for p in old if p not in files)
     if not changed and not removed:
         # Newer commit, but nothing this game uses changed: just remember it.
@@ -362,7 +477,8 @@ def check_for_update(src: GithubPackSource, root: Path, api_base: str = API_BASE
 
 def apply_update(src: GithubPackSource, root: Path, update: PackUpdate,
                  on_progress: Optional[ProgressFn] = None, api_base: str = API_BASE,
-                 raw_base: str = RAW_BASE, timeout: float = 60.0, workers: int = 8) -> str:
+                 raw_base: str = RAW_BASE, timeout: float = 60.0, workers: int = 8,
+                 lfs_base: str = LFS_BASE) -> str:
     """Download the new and changed files, remove the ones the pack dropped."""
     def report(stage: str, pct: int, msg: str) -> None:
         if on_progress:
@@ -375,11 +491,11 @@ def apply_update(src: GithubPackSource, root: Path, update: PackUpdate,
     files = remote_files(src, update.latest, api_base)
     todo = {p: files[p] for p in update.changed if p in files}
     if todo:
-        _fetch(src, update.latest, todo, root, report, raw_base, timeout, workers, "Updated")
+        _fetch(src, update.latest, todo, root, report, raw_base, timeout, workers, "Updated", lfs_base)
     for path in update.removed:
         # Only files the manifest says Sona MUD installed are ever removed.
         try:
-            _safe_target(root, path).unlink(missing_ok=True)
+            _safe_target(root, src.local(path)).unlink(missing_ok=True)
         except OSError:
             pass
     _write_manifest(root, src, update.latest, files)

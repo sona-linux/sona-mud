@@ -63,10 +63,23 @@ OFFICIAL_SOUNDPACKS: dict[str, OfficialSoundpack] = {
         url="https://github.com/stickbear2015/prometheus/archive/refs/heads/main.zip",
         archive_name="prometheus-soundpack.zip",
         size_hint="about 150 MB",
-        description="Official Prometheus MUSHclient soundpack with all triggers, aliases, Lua scripts, and OGG/WAV audio.",
+        description=(
+            "Official Prometheus MUSHclient soundpack with all triggers, aliases, Lua scripts, "
+            "and OGG/WAV audio, from stickbear2015/prometheus on GitHub. Sona MUD checks for "
+            "a newer build each time you connect, and spupdate updates it."
+        ),
         hosts=("prometheus-enterprises.com",),
         keywords=("prometheus", "eternal wars"),
         client_hint="MUSHclient",
+        # The MUSHclient folder is prometheus/ in the repository, and its sounds are
+        # kept with Git LFS (github_pack.py handles both). A copy an older Sona MUD
+        # unpacked from the zip above is taken on by its Prometheus.xml.
+        github=GithubPackSource(
+            repo="stickbear2015/prometheus",
+            branch="main",
+            prefix="prometheus/",
+            marker="prometheus/worlds/plugins/Prometheus.xml",
+        ),
     ),
     "cosmic-rage": OfficialSoundpack(
         world_id="cosmic-rage",
